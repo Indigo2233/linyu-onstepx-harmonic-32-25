@@ -46,26 +46,31 @@ void Goto::init() {
     settings.preferredPierSide = (PierSideSelect)PIER_SIDE_PREFERRED_DEFAULT;
   #endif
 
-  // calculate base and current maximum step rates
+  // Store the requested period separately from the hardware-limited period.
   #if GOTO_FEATURE == ON
     usPerStepBase = 1000000.0F/((axis1.getStepsPerMeasure()/RAD_DEG_RATIO)*SLEW_RATE_BASE_DESIRED);
-    #if SLEW_RATE_MEMORY != ON
-      settings.usPerStepCurrent = usPerStepBase;
-    #endif
   #else
     usPerStepBase = 1000000.0F/((axis1.getStepsPerMeasure()/RAD_DEG_RATIO)*1.0F);
-    settings.usPerStepCurrent = usPerStepBase;
   #endif
-  if (usPerStepBase < usPerStepLowerLimit()) usPerStepBase = usPerStepLowerLimit()*2.0F;
-  if (settings.usPerStepCurrent > 1000000.0F) settings.usPerStepCurrent = usPerStepBase;
-  if (settings.usPerStepCurrent < usPerStepBase/2.0F) settings.usPerStepCurrent = usPerStepBase/2.0F;
-  if (settings.usPerStepCurrent > usPerStepBase*2.0F) settings.usPerStepCurrent = usPerStepBase*2.0F;
+  usPerStepBase = fmaxf(usPerStepBase, usPerStepLowerLimit());
+  float requested = usPerStepBase;
+  #if GOTO_FEATURE == ON && SLEW_RATE_MEMORY == ON
+    requested = settings.usPerStepRequested;
+    // v0.10 stored an absolute period based on 1.5 deg/s. Keep its selected multiplier.
+    if (!settings.slewRateScaled && requested <= 1000000.0F) requested *= 1.5F / SLEW_RATE_BASE_DESIRED;
+  #endif
+  if (!(requested > 0.0F && requested <= 1000000.0F)) requested = usPerStepBase;
+  if (SLEW_RATE_MEMORY == ON) setSlewPeriod(requested);
+  else {
+    settings.usPerStepRequested = requested;
+    usPerStepCurrent = requested;
+    updateAccelerationRates();
+  }
 
   if (AXIS1_SYNC_THRESHOLD != OFF || AXIS2_SYNC_THRESHOLD != OFF) absoluteEncodersPresent = true;
   if (AXIS1_HOME_TOLERANCE != 0.0F || AXIS2_HOME_TOLERANCE != 0.0F ||
       AXIS1_TARGET_TOLERANCE != 0.0F || AXIS2_TARGET_TOLERANCE != 0.0F || absoluteEncodersPresent) encodersPresent = true;
 
-  updateAccelerationRates();
 }
 
 // goto to equatorial target position (Native coordinate system) using the defaut preferredPierSide
@@ -680,7 +685,7 @@ CommandError Goto::startAutoSlew() {
 
 // update acceleration rates for goto and guiding
 void Goto::updateAccelerationRates() {
-  radsPerSecondCurrent = (1000000.0F/settings.usPerStepCurrent)/(float)axis1.getStepsPerMeasure();
+  radsPerSecondCurrent = (1000000.0F/usPerStepCurrent)/(float)axis1.getStepsPerMeasure();
   rate = radsPerSecondCurrent;
   #if GOTO_FEATURE == ON
     float secondsToAccelerate = (degToRadF((float)(SLEW_ACCELERATION_DIST))/radsPerSecondCurrent)*2.0F;
@@ -693,6 +698,15 @@ void Goto::updateAccelerationRates() {
   axis1.setSlewAccelerationRateAbort(radsPerSecondCurrent/secondsToAccelerateAbort);
   axis2.setSlewAccelerationRate(radsPerSecondCurrent/secondsToAccelerate);
   axis2.setSlewAccelerationRateAbort(radsPerSecondCurrent/secondsToAccelerateAbort);
+}
+
+void Goto::setSlewPeriod(float period) {
+  if (GOTO_FEATURE == OFF) period = usPerStepBase;
+  settings.usPerStepRequested = fmaxf(usPerStepBase*0.5F, fminf(period, usPerStepBase*2.0F));
+  settings.slewRateScaled = true;
+  usPerStepCurrent = fmaxf(settings.usPerStepRequested, usPerStepLowerLimit());
+  nv.updateBytes(NV_MOUNT_GOTO_BASE, &settings, sizeof(GotoSettings));
+  updateAccelerationRates();
 }
 
 // estimate average microseconds per step lower limit

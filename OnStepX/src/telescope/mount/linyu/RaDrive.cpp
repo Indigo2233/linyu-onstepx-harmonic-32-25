@@ -12,6 +12,7 @@
 #include "RaDriveReply.h"
 #include "RaDriveWaveform.h"
 #include "RaLinkWatch.h"
+#include "RaStartupLimits.h"
 #include "Y57Position.h"
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +32,8 @@ constexpr uint8_t polls[] = {
 };
 constexpr unsigned long calibrationTimeoutMs = 8000;
 constexpr float calibrationRate = 0.10F;
+constexpr float retreatRate = 0.50F;
+constexpr unsigned long retreatTimeoutMs = 40000;
 
 RingbufHandle_t capture = nullptr;
 Preferences storage;
@@ -38,6 +41,8 @@ Y57::Calibration calibration{0, 0, 0, 0, 0, 0, 0};
 RaLinkWatch linkWatch;
 bool storageOpen, ready, armed, hasOptions, hasVersion, hasBattery, hasEncoder;
 bool calibrating;
+bool startupPending = true, retreating;
+bool startupRetreatCancelled;
 const char* fault = nullptr;
 uint8_t pending, status, health, options, lastTimeout, pollIndex;
 uint16_t encoder, battery, hardware, firmware;
@@ -49,6 +54,8 @@ uint8_t lastStaleMask;
 unsigned long requestAt, encoderAt, stableAt, calibrationAt, stallAt, armAt, lastPollAt;
 int64_t rawPosition, stablePosition, calibrationStartPosition;
 long querySteps, sampleSteps;
+unsigned long retreatAt;
+double retreatTarget;
 
 bool raDirectionReversed() {
   return (axis1.settings.reverse == ON) != (site.locationEx.latitude.sign < 0);
@@ -74,7 +81,7 @@ long shaftSteps(Axis& axis) {
   return axis.getInstrumentCoordinateSteps() - axis.getIndexPositionSteps();
 }
 
-void stopCalibrationMotor() {
+void stopRaMove() {
   digitalWrite(LINYU_MOTOR_ENABLE_PIN, HIGH);
   axis1.enable(false);
   axis1.autoSlewAbort();
@@ -87,9 +94,9 @@ bool mountIdle();
 
 void stopMotion() {
   ready = false;
-  if (calibrating) {
-    calibrating = false;
-    stopCalibrationMotor();
+  if (calibrating || retreating) {
+    calibrating = retreating = false;
+    stopRaMove();
   }
   if (linyuDecHomeReady()) {
     mount.enable(false);
@@ -111,6 +118,7 @@ void stopForLink(uint8_t staleMask, uint32_t pollGap) {
   lastStaleMask = staleMask;
   lastLinkStopPollGap = pollGap;
   if (calibrating) { stop("CAL_LINK"); return; }
+  if (retreating) { stop("RETREAT_LINK"); return; }
 
   stopMotion();
   // Every recovery reply must belong to a request issued after the stop.
@@ -169,7 +177,7 @@ void receive(unsigned long now) {
       status = reply.flags();
       linkWatch.observe(RaLinkFrame::Status, requestAt);
       if (armed && !(status & Reply::restartFlag)) {
-        if (ready || calibrating || linkWatch.recovering) stop("RESTART");
+        if (ready || calibrating || retreating || linkWatch.recovering) stop("RESTART");
         linkWatch.clearFrames();
         armed = hasOptions = hasVersion = hasBattery = hasEncoder = false;
       }
@@ -212,11 +220,28 @@ void request(uint8_t code, unsigned long now) {
   if (code == Reply::restartCode) Serial1.write(arm, sizeof(arm)); else Serial1.write(query, sizeof(query));
 }
 
-bool establishCoordinate() {
+double physicalRaDegrees() {
+  return radToDeg(home.getPosition(CR_MOUNT).a1) +
+         calibration.direction * Y57::axisDegrees(rawPosition, calibration.units);
+}
+
+RaStartupLimits startupLimits() {
+  const double min = radToDeg(axis1.settings.limits.min);
+  const double max = radToDeg(axis1.settings.limits.max);
+  if (transform.mountType != GEM) return {min, max};
+  double dec = axis2.getInstrumentCoordinate();
+  const double decHome = home.getPosition(CR_MOUNT).a2;
+  if (fabs(dec - decHome) <= 0.5 / axis2.getStepsPerMeasure()) dec = decHome;
+  const bool west = transform.instrumentToMount(0.0, dec).pierSide == PIER_SIDE_WEST;
+  return RaStartupLimits::forPierSide(min, max, west, radToDeg(limits.settings.pastMeridianE),
+                                     radToDeg(limits.settings.pastMeridianW));
+}
+
+bool restoreCoordinate(double min, double max) {
   const double homePosition = home.getPosition(CR_MOUNT).a1;
   long steps;
   if (!Y57::restoreSteps(rawPosition, calibration.units, calibration.direction, radToDeg(homePosition),
-                         radToDeg(axis1.settings.limits.min), radToDeg(axis1.settings.limits.max), steps)) {
+                         min, max, steps)) {
     fault = "RANGE";
     return false;
   }
@@ -227,10 +252,66 @@ bool establishCoordinate() {
   else axis1.setInstrumentCoordinate(homePosition + steps / axis1.getStepsPerMeasure());
   sampleSteps = axis1.getMotorPositionSteps();
   if (pending == Reply::positionCode) querySteps = sampleSteps;
+  return true;
+}
+
+bool establishCoordinate() {
+  if (!restoreCoordinate(radToDeg(axis1.settings.limits.min), radToDeg(axis1.settings.limits.max))) return false;
   linkWatch.recovering = false;
   ready = true;
   if (park.state == PS_UNPARKED && linyuDecHomeReady()) limits.enabled(true);
   return true;
+}
+
+void startStartupRestore(unsigned long now) {
+  const RaStartupLimits range = startupLimits();
+  const double coordinate = physicalRaDegrees();
+  const auto action = range.plan(coordinate, retreatTarget);
+  if (action == RaStartupAction::Restore) {
+    if (establishCoordinate()) startupPending = false;
+    return;
+  }
+  if (action == RaStartupAction::OutsideRange) { stop("RANGE"); return; }
+  if (startupRetreatCancelled) { stop("RETREAT_ABORT"); return; }
+  if (mount.motorFault() || initError.driver || initError.nv || initError.value ||
+      axis1.motionErrorSensed(DIR_BOTH) || axis2.motionErrorSensed(DIR_BOTH)) {
+    stop("RETREAT_DRIVER");
+    return;
+  }
+  if (!restoreCoordinate(range.min - RaStartupLimits::maxTravel, range.max + RaStartupLimits::maxTravel)) return;
+
+  mount.tracking(false);
+  axis1.setBacklash(0);
+  axis1.setTargetCoordinate(degToRad(retreatTarget));
+  retreating = true;
+  retreatAt = now;
+  axis1.enable(true);
+  digitalWrite(LINYU_MOTOR_ENABLE_PIN, LOW);
+  if (axis1.autoGoto(degToRadF(retreatRate)) != CE_NONE) stop("RETREAT_MOTION");
+}
+
+void finishStartupRetreat(unsigned long now) {
+  if (now - retreatAt >= retreatTimeoutMs) { stop("RETREAT_TIME"); return; }
+  if (!axis1.isEnabled() || mount.motorFault() || axis1.motionErrorSensed(DIR_BOTH) ||
+      axis2.motionErrorSensed(DIR_BOTH)) { stop("RETREAT_DRIVER"); return; }
+
+  const double driveDegrees = calibration.direction * Y57::axisDegrees(rawPosition, calibration.units);
+  const double pulseDegrees = radToDeg(sampleSteps / axis1.getStepsPerMeasure());
+  if (fabs(driveDegrees - pulseDegrees) > 0.25) { stop("RETREAT_POS"); return; }
+  if (fabs(physicalRaDegrees() - retreatTarget) > RaStartupLimits::maxTravel + 0.25) {
+    stop("RETREAT_RANGE");
+    return;
+  }
+  if (axis1.isSlewing() || axis1.getFrequencySteps() != 0 ||
+      now - stableAt < stableMs || sampleSteps != axis1.getMotorPositionSteps()) return;
+  if (!startupLimits().contains(physicalRaDegrees()) || fabs(physicalRaDegrees() - retreatTarget) > 0.25) {
+    stop("RETREAT_POS");
+    return;
+  }
+  stopRaMove();
+  retreating = false;
+  startupPending = false;
+  establishCoordinate();
 }
 
 void finishCalibration(unsigned long now) {
@@ -250,7 +331,7 @@ void finishCalibration(unsigned long now) {
     stop("CAL_SCALE");
     return;
   }
-  stopCalibrationMotor();
+  stopRaMove();
   calibrating = false;
   const Y57::Calibration value{Y57::calibrationVersion, hardware, uint8_t(options & Y57::coordinateOptions),
                                direction, uint8_t(raDirectionReversed()), 0, units};
@@ -259,6 +340,7 @@ void finishCalibration(unsigned long now) {
     return;
   }
   calibration = value;
+  startupPending = false;
   establishCoordinate();
 }
 
@@ -289,15 +371,15 @@ void poll() {
 
   const bool fresh = linyuRaLink();
   if (!batteryGood() || !driveHealthy()) {
-    if (ready || calibrating || (linkWatch.recovering && fresh)) stop(!batteryGood() ? "BAT" : "PROTECT");
+    if (ready || calibrating || retreating || (linkWatch.recovering && fresh)) stop(!batteryGood() ? "BAT" : "PROTECT");
     return;
   }
-  const bool slewing = calibrating || mount.isSlewing() || goTo.state != GS_NONE;
+  const bool slewing = calibrating || retreating || mount.isSlewing() || goTo.state != GS_NONE;
   const uint8_t staleMask = linkWatch.stale(now, slewing ? RaLinkWatch::freshMs : RaLinkWatch::stopMs);
-  if ((ready || calibrating) && staleMask) { stopForLink(staleMask, pollGap); return; }
-  if (calibrating || ready) {
+  if ((ready || calibrating || retreating) && staleMask) { stopForLink(staleMask, pollGap); return; }
+  if (calibrating || ready || retreating) {
     if (!Y57::supportedHardware(hardware)) { stop("MODEL"); return; }
-    if (ready && !hasCalibration()) { stop("HOME"); return; }
+    if ((ready || retreating) && !hasCalibration()) { stop("HOME"); return; }
     if ((status & Reply::stallFlag) && axis1.getFrequencySteps() != 0) {
       if (!stallAt) stallAt = now;
       if (now - stallAt >= 150) { stop("STALL"); return; }
@@ -308,8 +390,15 @@ void poll() {
     else if (now - calibrationAt >= calibrationTimeoutMs) stop("CAL_LINK");
     return;
   }
+  if (retreating) {
+    if (fresh) finishStartupRetreat(now); else stop("RETREAT_LINK");
+    return;
+  }
   if (!ready && fresh && hasCalibration() && !(status & Reply::stallFlag) &&
-      linkWatch.canRestore(now, stableAt, mountIdle())) establishCoordinate();
+      linkWatch.canRestore(now, stableAt, mountIdle())) {
+    if (!startupPending) establishCoordinate();
+    else if (linyuDecHomeReady() && park.state == PS_UNPARKED) startStartupRestore(now);
+  }
   if (ready && linkWatch.age(RaLinkFrame::Position, now) < RaLinkWatch::freshMs) {
     const double driveDegrees = calibration.direction * Y57::axisDegrees(rawPosition, calibration.units);
     const double pulseDegrees = radToDeg(sampleSteps / axis1.getStepsPerMeasure());
@@ -330,6 +419,7 @@ const char* state() {
   if (!batteryGood()) return "BAT";
   if (!storageOpen) return "STORE";
   if (calibrating) return "CAL";
+  if (retreating) return "RETREAT";
   if (!hasCalibration()) return "HOME";
   if (linkWatch.recovering) return "RECOVER";
   return ready ? "OK" : "WAIT";
@@ -408,8 +498,10 @@ CommandError linyuCalibrateRa() {
   return result;
 }
 
-void linyuCancelRaCalibration() {
+void linyuCancelRaMove() {
   if (calibrating) stop("CAL_ABORT");
+  if (retreating) stop("RETREAT_ABORT");
+  if (startupPending) startupRetreatCancelled = true;
 }
 
 CommandError linyuSetHome() {
@@ -429,7 +521,7 @@ CommandError linyuSetHome() {
 
 bool linyuRaDiagnostic(char selector, char* reply, size_t size) {
   switch (selector) {
-    case 'Z': snprintf(reply, size, "Linyu-OnStepX-v0.10-Y57-DecHome"); break;
+    case 'Z': snprintf(reply, size, "Linyu-OnStepX-v0.11-Y57-DecHome"); break;
     case 'X': snprintf(reply, size, "%s,%02X,%.4f", state(), unsigned(status),
       linkWatch.age(RaLinkFrame::Position, millis()) < RaLinkWatch::freshMs && hasCalibration() ?
         Y57::axisDegrees(rawPosition, calibration.units) * calibration.direction : 0.0); break;

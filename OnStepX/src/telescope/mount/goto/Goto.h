@@ -25,10 +25,12 @@ typedef struct MeridianFlipHome {
 typedef struct GotoSettings {
   bool meridianFlipAuto  :1;
   bool meridianFlipPause :1;
+  bool slewRateScaled    :1;
   PierSideSelect preferredPierSide;
-  float usPerStepCurrent;
+  float usPerStepRequested;
 } GotoSettings;
 #pragma pack()
+static_assert(sizeof(GotoSettings) == GotoSettingsSize, "GoTo NV settings layout changed");
 
 typedef struct AlignState {
   uint8_t currentStar;
@@ -127,6 +129,7 @@ class Goto {
 
     // estimate average microseconds per step lower limit
     float usPerStepLowerLimit();
+    void setSlewPeriod(float period);
 
     // get least distance between coordinates
     inline double dist(double a, double b) { if (a > b) return a - b; else return b - a; }
@@ -155,12 +158,13 @@ class Goto {
     AlignState alignState = {0, 0};
 
     float      usPerStepBase        = 128.0F;
+    float      usPerStepCurrent     = 128.0F;
     float      radsPerSecondCurrent;
 
     double slewDestinationDistHA = 0.0;
     double slewDestinationDistDec = 0.0;
 
-    GotoSettings settings = {MFLIP_AUTOMATIC_DEFAULT == ON, MFLIP_PAUSE_HOME_DEFAULT == ON, (PierSideSelect)PIER_SIDE_PREFERRED_DEFAULT, 1000001.0F};
+    GotoSettings settings = {MFLIP_AUTOMATIC_DEFAULT == ON, MFLIP_PAUSE_HOME_DEFAULT == ON, false, (PierSideSelect)PIER_SIDE_PREFERRED_DEFAULT, 1000001.0F};
 };
 
 extern Goto goTo;

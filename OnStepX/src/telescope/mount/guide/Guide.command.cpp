@@ -88,7 +88,7 @@ bool Guide::command(char *reply, char *command, char *parameter, bool *supressFr
   //            Returns: Nothing
   if (command[0] == 'Q') {
     if (command[1] == 0) {
-        linyuCancelRaCalibration();
+        linyuCancelRaMove();
         linyuCancelDecHome();
         #if GOTO_FEATURE == ON
           goTo.abort();
@@ -99,7 +99,7 @@ bool Guide::command(char *reply, char *command, char *parameter, bool *supressFr
     // :Qe# Qw#   Halt east/westward Slews
     //            Returns: Nothing
     if ((command[1] == 'e' || command[1] == 'w') && parameter[0] == 0) {
-      linyuCancelRaCalibration();
+      linyuCancelRaMove();
       stopAxis1();
       *numericReply = false;
     } else

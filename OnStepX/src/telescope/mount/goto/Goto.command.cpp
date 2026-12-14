@@ -219,8 +219,8 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *supressFra
       //            Returns: Value
       if (parameter[0] == '9')  {
         switch (parameter[1]) {
-          // current rate in us/step
-          case '2': sprintF(reply, "%0.3f", settings.usPerStepCurrent); break;
+          // requested rate in us/step, including a preset capped by the hardware
+          case '2': sprintF(reply, "%0.3f", settings.usPerStepRequested); break;
           // default base rate in us/step
           case '3': sprintF(reply, "%0.3f", usPerStepBase); break;
           // pierSide 0 = None, 1 = East, 2 = West (with suffix 'N' if meridian flips are disabled)
@@ -230,7 +230,7 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *supressFra
           // preferred pier side
           case '6': reply[0] = transform.meridianFlips ? "EWB"[settings.preferredPierSide - 1] : 'E'; reply[1] = 0; break;
           // current step rate in deg/s
-          case '7': sprintF(reply, "%0.1f", (1000000.0F/settings.usPerStepCurrent)/degToRadF(axis1.getStepsPerMeasure())); break;
+          case '7': sprintF(reply, "%0.1f", radToDegF(radsPerSecondCurrent)); break;
           // fastest step rate in us/step
           case '9': sprintF(reply, "%0.3f",usPerStepLowerLimit()); break;
           default: return false;
@@ -493,33 +493,25 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *supressFra
         switch (parameter[1]) {
           // set new slew rate (returns 1 success or 0 failure)
           case '2':
-            if (state == GS_NONE && guide.state == GU_NONE) {
+            if (state == GS_NONE && guide.state == GU_NONE && !mount.isSlewing()) {
               char *conv_end;
-              settings.usPerStepCurrent = strtod(&parameter[3], &conv_end);
-              if (settings.usPerStepCurrent < usPerStepBase/2.0) settings.usPerStepCurrent = usPerStepBase/2.0;
-              if (settings.usPerStepCurrent > usPerStepBase*2.0) settings.usPerStepCurrent = usPerStepBase*2.0;
-              if (settings.usPerStepCurrent < usPerStepLowerLimit()) settings.usPerStepCurrent = usPerStepLowerLimit();
-              if (GOTO_FEATURE == OFF) settings.usPerStepCurrent = usPerStepBase; // force base rate
-              nv.updateBytes(NV_MOUNT_GOTO_BASE, &settings, sizeof(GotoSettings));
-              updateAccelerationRates();
+              const float period = strtod(&parameter[3], &conv_end);
+              if (parameter[2] != ',' || conv_end == &parameter[3] || *conv_end ||
+                  !isfinite(period) || period <= 0.0F) *commandError = CE_PARAM_RANGE;
+              else setSlewPeriod(period);
             } else *commandError = CE_SLEW_IN_MOTION;
           break;
           // slew rate preset (returns nothing)
           case '3':
             *numericReply = false;
-            if (state == GS_NONE && guide.state == GU_NONE) {
+            if (state == GS_NONE && guide.state == GU_NONE && !mount.isSlewing()) {
               switch (parameter[3]) {
-                case '5': settings.usPerStepCurrent = usPerStepBase*2.0; break; // 50%
-                case '4': settings.usPerStepCurrent = usPerStepBase*1.5; break; // 75%
-                case '3': settings.usPerStepCurrent = usPerStepBase;     break; // 100%
-                case '2': settings.usPerStepCurrent = usPerStepBase/1.5; break; // 150%
-                case '1': settings.usPerStepCurrent = usPerStepBase/2.0; break; // 200%
-                default:  settings.usPerStepCurrent = usPerStepBase;
+                case '5': setSlewPeriod(usPerStepBase*2.0F); break;
+                case '4': setSlewPeriod(usPerStepBase*1.5F); break;
+                case '2': setSlewPeriod(usPerStepBase/1.5F); break;
+                case '1': setSlewPeriod(usPerStepBase*0.5F); break;
+                default: setSlewPeriod(usPerStepBase); break;
               }
-              if (settings.usPerStepCurrent < usPerStepLowerLimit()) settings.usPerStepCurrent = usPerStepLowerLimit();
-              if (GOTO_FEATURE == OFF) settings.usPerStepCurrent = usPerStepBase; // force base rate
-              nv.updateBytes(NV_MOUNT_GOTO_BASE, &settings, sizeof(GotoSettings));
-              updateAccelerationRates();
             } else *commandError = CE_SLEW_IN_MOTION;
           break;
 
