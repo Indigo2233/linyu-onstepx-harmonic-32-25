@@ -115,6 +115,15 @@ static void verifyY57Position() {
   assert(shaft.plan(194.501, retreatTarget) == RaStartupAction::OutsideRange);
   assert(shaft.plan(-194.501, retreatTarget) == RaStartupAction::OutsideRange);
   assert((RaStartupLimits{2, 1}.plan(1.5, retreatTarget) == RaStartupAction::OutsideRange));
+  // :hJ# walks a long excursion back one maxTravel step at a time.
+  assert(shaft.planStep(181, retreatTarget) == RaStartupAction::Retreat && retreatTarget == 179.5);
+  assert(shaft.planStep(-181, retreatTarget) == RaStartupAction::Retreat && retreatTarget == -179.5);
+  assert(shaft.planStep(195, retreatTarget) == RaStartupAction::Retreat && retreatTarget == 180);
+  assert(shaft.planStep(-195, retreatTarget) == RaStartupAction::Retreat && retreatTarget == -180);
+  assert(shaft.planStep(210, retreatTarget) == RaStartupAction::Retreat && retreatTarget == 195);
+  assert(shaft.planStep(-210, retreatTarget) == RaStartupAction::Retreat && retreatTarget == -195);
+  assert(shaft.planStep(-30, retreatTarget) == RaStartupAction::Restore);
+  assert((RaStartupLimits{2, 1}.planStep(1.5, retreatTarget) == RaStartupAction::OutsideRange));
   assert(!Y57::restoreSteps(0xFFFFFFFF, unitsEmm, 1, 90, -180, 180, steps));
   assert(!Y57::restoreSteps(0, unitsEmm, 0, 90, -180, 180, steps));
 

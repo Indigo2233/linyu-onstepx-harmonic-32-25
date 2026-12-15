@@ -20,4 +20,20 @@ struct RaStartupLimits {
       return RaStartupAction::OutsideRange;
     return RaStartupAction::Retreat;
   }
+
+  // Operator-requested step: the same bounds as plan(), but the move is clamped to
+  // maxTravel so a long excursion can be walked back with repeated retries.
+  RaStartupAction planStep(double coordinate, double& target) const {
+    if (!(min < max)) return RaStartupAction::OutsideRange;
+    if (contains(coordinate)) return RaStartupAction::Restore;
+    if (max - min < 2.0 * clearance) return RaStartupAction::OutsideRange;
+    if (coordinate < min) {
+      target = min + clearance;
+      if (target - coordinate > maxTravel) target = coordinate + maxTravel;
+    } else {
+      target = max - clearance;
+      if (coordinate - target > maxTravel) target = coordinate - maxTravel;
+    }
+    return RaStartupAction::Retreat;
+  }
 };

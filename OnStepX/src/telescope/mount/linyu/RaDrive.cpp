@@ -49,6 +49,7 @@ bool storageOpen, ready, armed, hasOptions, hasVersion, hasBattery, hasEncoder;
 bool calibrating;
 bool startupPending = true, retreating;
 bool startupRetreatCancelled;
+bool stepping;
 const char* fault = nullptr;
 const char* retreatFault = nullptr;
 uint8_t pending, status, health, options, lastTimeout, pollIndex;
@@ -279,7 +280,10 @@ bool establishCoordinate() {
 void startStartupRestore(unsigned long now) {
   const auto range = shaftLimits();
   const double coordinate = physicalRaDegrees();
-  const auto action = range.plan(coordinate, retreatTarget);
+  // A step is armed by :hJ# and consumed here, so a later automatic attempt never inherits it.
+  const bool step = stepping;
+  stepping = false;
+  const auto action = step ? range.planStep(coordinate, retreatTarget) : range.plan(coordinate, retreatTarget);
   if (action == RaStartupAction::Restore) {
     if (establishCoordinate()) startupPending = false;
     return;
@@ -293,7 +297,12 @@ void startStartupRestore(unsigned long now) {
     stopStartupRetreat("RETREAT_DRIVER");
     return;
   }
-  if (!restoreCoordinate(range.min - RaStartupLimits::maxTravel, range.max + RaStartupLimits::maxTravel)) return;
+  // The temporary coordinate must contain the current shaft angle; a step can start
+  // further outside than one automatic retreat travels.
+  double widen = RaStartupLimits::maxTravel;
+  const double outside = coordinate < range.min ? range.min - coordinate : coordinate > range.max ? coordinate - range.max : 0.0;
+  if (outside + RaStartupLimits::clearance > widen) widen = outside + RaStartupLimits::clearance;
+  if (!restoreCoordinate(range.min - widen, range.max + widen)) return;
 
   mount.tracking(false);
   axis1.setBacklash(0);
@@ -318,13 +327,16 @@ void finishStartupRetreat(unsigned long now) {
   }
   if (axis1.isSlewing() || axis1.getFrequencySteps() != 0 ||
       now - stableAt < stableMs || sampleSteps != axis1.getMotorPositionSteps()) return;
-  if (!shaftLimits().contains(physicalRaDegrees()) || fabs(physicalRaDegrees() - retreatTarget) > 0.25) {
+  if (fabs(physicalRaDegrees() - retreatTarget) > 0.25) {
     stopStartupRetreat("RETREAT_POS");
     return;
   }
   stopRaMove();
   retreating = false;
-  if (establishCoordinate()) startupPending = false;
+  // A step may stop short of the shaft limits; :hJ# walks it the rest of the way.
+  if (shaftLimits().contains(physicalRaDegrees())) {
+    if (establishCoordinate()) startupPending = false;
+  } else stopStartupRetreat("RANGE");
 }
 
 void finishCalibration(unsigned long now) {
@@ -533,8 +545,13 @@ CommandError linyuRetryRaRetreat() {
     return CE_SLEW_ERR_HARDWARE_FAULT;
   if (!linkWatch.canRestore(millis(), stableAt, true)) return CE_SLEW_IN_MOTION;
   double target;
-  if (shaftLimits().plan(physicalRaDegrees(), target) == RaStartupAction::OutsideRange)
-    return CE_SLEW_ERR_OUTSIDE_LIMITS;
+  if (shaftLimits().plan(physicalRaDegrees(), target) == RaStartupAction::OutsideRange) {
+    // An excursion longer than one automatic retreat is not fatal: :hJ# walks the shaft
+    // back one maxTravel step at a time until it is inside the limits.
+    if (shaftLimits().planStep(physicalRaDegrees(), target) != RaStartupAction::Retreat)
+      return CE_SLEW_ERR_OUTSIDE_LIMITS;
+    stepping = true;
+  }
   retreatFault = nullptr;
   startupRetreatCancelled = false;
   return CE_NONE;
