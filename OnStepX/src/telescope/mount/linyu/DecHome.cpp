@@ -94,16 +94,12 @@ void poll() {
   const bool inputStable = now - inputChangedAt >= inputDebounceMs;
 
   if (search.stage == DecHomeStage::Waiting) {
-    if (long(now - startAfter) < 0 || !inputStable) return;
+    if (park.state != PS_UNPARKED || long(now - startAfter) < 0 || !inputStable) return;
     const double stepsPerDegree = axis2.getStepsPerMeasure() / RAD_DEG_RATIO;
     if (fabs(stepsPerDegree - AXIS2_STEPS_PER_DEGREE) > 0.01) { fail("SCALE"); return; }
     if (initError.driver || initError.nv || initError.value || axis2.motorFault() ||
         axis2.motionErrorSensed(DIR_BOTH)) {
       fail("DRIVER");
-      return;
-    }
-    if (park.state != PS_UNPARKED) {
-      fail("PARKED");
       return;
     }
     limits.enabled(false);
@@ -165,6 +161,6 @@ void linyuDecHomeStatus(char* reply, size_t size) {
                       search.stage == DecHomeStage::Settling ? "STOP" :
                       search.stage == DecHomeStage::Returning ? "BACK" :
                       search.stage == DecHomeStage::Done ? "OK" : "FAIL";
-  snprintf(reply, size, "%s,%u,%s", state, unsigned(sensorBlocked()),
-           *error ? error : "-");
+  const char* detail = search.stage == DecHomeStage::Waiting && park.state != PS_UNPARKED ? "PARKED" : error;
+  snprintf(reply, size, "%s,%u,%s", state, unsigned(sensorBlocked()), *detail ? detail : "-");
 }

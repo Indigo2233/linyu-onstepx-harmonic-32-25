@@ -1,0 +1,9 @@
+/build/
+/.venv/
+__pycache__/
+*.pyc
+*.bin
+*.elf
+*.map
+*.hex
+*.zip

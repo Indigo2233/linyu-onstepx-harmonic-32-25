@@ -20,16 +20,4 @@ struct RaStartupLimits {
       return RaStartupAction::OutsideRange;
     return RaStartupAction::Retreat;
   }
-
-  static RaStartupLimits forPierSide(double min, double max, bool west, double eastLimit, double westLimit) {
-    // On the west pier side, the mount's hour angle is the RA shaft angle minus 180 degrees.
-    if (west) {
-      min += 180.0;
-      const double meridianMax = westLimit + 180.0;
-      if (meridianMax < max) max = meridianMax;
-      return {min, max};
-    }
-    if (-eastLimit > min) min = -eastLimit;
-    return {min, max};
-  }
 };

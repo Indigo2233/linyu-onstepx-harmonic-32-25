@@ -83,6 +83,11 @@ bool Home::command(char *reply, char *command, char *parameter, bool *supressFra
       *commandError = linyuRetryDecHome();
     } else
 
+    // :hJ#       Retry startup RA retreat after correcting the problem.
+    if (command[1] == 'J' && parameter[0] == 0) {
+      *commandError = linyuRetryRaRetreat();
+    } else
+
     // :hF#       Reset mount at the home position.  This position is required for a cold Start.
     //            Point to the celestial pole.  GEM w/counterweights pointing downwards (CWD position).  Equatorial fork mounts at HA = 0.
     //            Returns: Nothing
